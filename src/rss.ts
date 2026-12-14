@@ -15,7 +15,7 @@ function tag(item: string, name: string): string {
   return decodeEntities(raw).trim();
 }
 
-/** Every item of a feed, as title, link and plain description. */
+/** Every item of a feed, as title, link, plain description and the publisher. */
 export function parseFeedItems(xml: string, limit = 10): Array<Source & { site: string }> {
   const items = xml.match(/<item>([\s\S]*?)<\/item>/gi) || [];
   const out: Array<Source & { site: string }> = [];
@@ -24,7 +24,10 @@ export function parseFeedItems(xml: string, limit = 10): Array<Source & { site: 
     const url = tag(block, 'link');
     if (!title || !/^https?:\/\//.test(url)) continue;
     const description = plainText(tag(block, 'description')).slice(0, 400);
-    out.push({ title, url, snippet: description, site: siteOf(url) });
+    // Google News links are redirects; the real publisher is in <source url="...">.
+    const publisher = block.match(/<source[^>]*\surl="([^"]+)"/i);
+    const site = publisher ? siteOf(publisher[1]!) : siteOf(url);
+    out.push({ title, url, snippet: description, site });
     if (out.length >= limit) break;
   }
   return out;
@@ -33,6 +36,6 @@ export function parseFeedItems(xml: string, limit = 10): Array<Source & { site: 
 /** Google News puts the publisher name at the end of each title. */
 export const stripPublisher = (title: string): string => title.replace(/\s+-\s+[^-]{2,40}$/, '').trim();
 
-/** True for the generic Microsoft page that Bing serves to a blocked client. */
+/** True for the generic Microsoft pages that Bing serves to a blocked client. */
 export const isBingBlockPage = (url: string): boolean =>
-  /msockid/i.test(url) || /^https?:\/\/(www\.)?(microsoft|bing|account\.microsoft|m365\.cloud\.microsoft)\.com/i.test(url);
+  /msockid/i.test(url) || /(^|\.)(microsoft|bing|microsoftonline|live|office)\.(com|net)$/i.test(siteOf(url));
