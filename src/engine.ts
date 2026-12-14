@@ -1,13 +1,16 @@
 /**
  * The search engine behind GNX Search 1.0.
  *
- * Bing's result feed gives the pages, Google News is the fallback, and
- * Wikipedia gives a short factual answer when the question is about a known
- * thing. Everything is cached for a few minutes so a second ask costs nothing.
+ * The result feed and the news feed give the pages, Wikipedia gives a short
+ * factual answer when the question is about a known thing. Everything is
+ * cached for a few minutes so a second ask costs nothing.
  */
 
 import { parseArchiveAudio, parseBingImages, parseYouTubeVideos, type Source } from './parsers.js';
 import { isBingBlockPage, parseFeedItems, stripPublisher } from './rss.js';
+
+/** A page plus the publisher host, which the app shows as the site. */
+export type Page = Source & { site?: string };
 
 export type SearchPart = { text: string; url: string; score: number };
 export type SearchAnswer = {
@@ -56,7 +59,7 @@ function cached<T>(key: string, run: () => Promise<T>): Promise<T> {
 }
 
 /** Bing's result feed for a query, without the pages it serves when blocked. */
-async function bingFeed(query: string, limit: number): Promise<Source[]> {
+async function bingFeed(query: string, limit: number): Promise<Page[]> {
   const xml = await fetchText(
     `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss&count=${Math.max(limit, 8)}`,
     'application/rss+xml,text/xml',
@@ -65,11 +68,11 @@ async function bingFeed(query: string, limit: number): Promise<Source[]> {
   return parseFeedItems(xml, limit + 4)
     .filter(item => aboutBing || !isBingBlockPage(item.url))
     .slice(0, limit)
-    .map(item => ({ title: item.title, url: item.url, snippet: item.snippet }));
+    .map(item => ({ title: item.title, url: item.url, snippet: item.snippet, site: item.site }));
 }
 
 /** Google News for a query, which keeps working when the web results do not. */
-async function newsFeed(query: string, limit: number): Promise<Source[]> {
+async function newsFeed(query: string, limit: number): Promise<Page[]> {
   const xml = await fetchText(
     `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`,
     'application/rss+xml,text/xml',
@@ -78,15 +81,46 @@ async function newsFeed(query: string, limit: number): Promise<Source[]> {
     title: stripPublisher(item.title),
     url: item.url,
     snippet: item.snippet,
+    site: item.site,
   }));
 }
 
-/** Web pages for a query. Empty list when the engine says no or is unreachable. */
-export async function webResults(query: string, limit: number): Promise<Source[]> {
+const STOP = new Set(['the', 'and', 'for', 'with', 'what', 'when', 'where', 'which', 'who', 'why', 'how',
+  'last', 'this', 'that', 'from', 'about', 'does', 'did', 'was', 'were', 'are', 'is', 'news', 'latest']);
+
+/** The words of the question that carry meaning. */
+const queryWords = (query: string) =>
+  (query.toLowerCase().match(/[a-z]{4,}/g) ?? []).filter(word => !STOP.has(word));
+
+/** True when a page speaks about the question, not something else. */
+function relevant(query: string, page: Page): boolean {
+  const words = queryWords(query);
+  if (!words.length) return true;
+  const text = `${page.title} ${page.snippet}`.toLowerCase();
+  return words.some(word => text.includes(word));
+}
+
+/**
+ * Web pages for a query: the result feed and the news feed together, with the
+ * pages that do not speak about the question dropped. A cloud server gets poor
+ * results from Bing, so the news feed carries recent questions.
+ */
+export async function webResults(query: string, limit: number): Promise<Page[]> {
   return cached(`web:${limit}:${query.toLowerCase()}`, async () => {
-    const web = await bingFeed(query, limit).catch(() => [] as Source[]);
-    if (web.length) return web;
-    return newsFeed(query, limit).catch(() => [] as Source[]);
+    const [web, news] = await Promise.all([
+      bingFeed(query, limit).catch(() => [] as Page[]),
+      newsFeed(query, limit).catch(() => [] as Page[]),
+    ]);
+    const pages: Page[] = [];
+    const seen = new Set<string>();
+    for (const page of [...web, ...news]) {
+      if (seen.has(page.url) || !relevant(query, page)) continue;
+      seen.add(page.url);
+      pages.push(page);
+      if (pages.length >= limit) break;
+    }
+    // Nothing matched: keep what the web had rather than answer with nothing.
+    return pages.length ? pages : web.slice(0, limit);
   });
 }
 
@@ -104,7 +138,7 @@ export async function wikiAnswer(query: string): Promise<string> {
       return '';
     }
     if (!title) return '';
-    const words = query.toLowerCase().match(/[a-z]{4,}/g) ?? [];
+    const words = queryWords(query);
     const titleText = title.toLowerCase();
     if (words.length && !words.some(word => titleText.includes(word))) return '';
     const summaryText = await fetchText(
@@ -127,11 +161,11 @@ export async function search(query: string, limit = 8): Promise<SearchAnswer> {
   if (!clean) return { query: '', answer: '', sources: [], parts: [] };
 
   const [pages, wiki] = await Promise.all([
-    webResults(clean, limit).catch(() => [] as Source[]),
+    webResults(clean, limit).catch(() => [] as Page[]),
     wikiAnswer(clean).catch(() => ''),
   ]);
 
-  const sources: Source[] = [];
+  const sources: Page[] = [];
   const seen = new Set<string>();
   for (const page of pages) {
     if (seen.has(page.url)) continue;
