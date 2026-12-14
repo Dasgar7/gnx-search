@@ -1,12 +1,13 @@
 /**
  * The search engine behind GNX Search 1.0.
  *
- * Bing gives the page list, Wikipedia gives a short factual answer when the
- * question is about a known thing. Everything is cached for a few minutes so a
- * second ask costs nothing.
+ * Bing's result feed gives the pages, Google News is the fallback, and
+ * Wikipedia gives a short factual answer when the question is about a known
+ * thing. Everything is cached for a few minutes so a second ask costs nothing.
  */
 
-import { parseArchiveAudio, parseBingImages, parseBingResults, parseYouTubeVideos, type Source } from './parsers.js';
+import { parseArchiveAudio, parseBingImages, parseYouTubeVideos, type Source } from './parsers.js';
+import { isBingBlockPage, parseFeedItems, stripPublisher } from './rss.js';
 
 export type SearchPart = { text: string; url: string; score: number };
 export type SearchAnswer = {
@@ -54,11 +55,38 @@ function cached<T>(key: string, run: () => Promise<T>): Promise<T> {
   });
 }
 
+/** Bing's result feed for a query, without the pages it serves when blocked. */
+async function bingFeed(query: string, limit: number): Promise<Source[]> {
+  const xml = await fetchText(
+    `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss&count=${Math.max(limit, 8)}`,
+    'application/rss+xml,text/xml',
+  );
+  const aboutBing = /bing|microsoft/i.test(query);
+  return parseFeedItems(xml, limit + 4)
+    .filter(item => aboutBing || !isBingBlockPage(item.url))
+    .slice(0, limit)
+    .map(item => ({ title: item.title, url: item.url, snippet: item.snippet }));
+}
+
+/** Google News for a query, which keeps working when the web results do not. */
+async function newsFeed(query: string, limit: number): Promise<Source[]> {
+  const xml = await fetchText(
+    `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`,
+    'application/rss+xml,text/xml',
+  );
+  return parseFeedItems(xml, limit).map(item => ({
+    title: stripPublisher(item.title),
+    url: item.url,
+    snippet: item.snippet,
+  }));
+}
+
 /** Web pages for a query. Empty list when the engine says no or is unreachable. */
 export async function webResults(query: string, limit: number): Promise<Source[]> {
   return cached(`web:${limit}:${query.toLowerCase()}`, async () => {
-    const html = await fetchText(`https://www.bing.com/search?q=${encodeURIComponent(query)}&setlang=en`);
-    return parseBingResults(html, limit);
+    const web = await bingFeed(query, limit).catch(() => [] as Source[]);
+    if (web.length) return web;
+    return newsFeed(query, limit).catch(() => [] as Source[]);
   });
 }
 
