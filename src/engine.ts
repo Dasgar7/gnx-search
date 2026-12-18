@@ -48,9 +48,9 @@ export async function fetchText(url: string, accept = 'text/html,application/jso
     }
   };
   let res = await attempt();
-  // Wikipedia and the feeds rate-limit a busy server now and then: retry once.
-  if (res.status === 429 || res.status >= 500) {
-    await new Promise(resolve => setTimeout(resolve, 800));
+  // Wikipedia and the feeds rate-limit a busy server now and then: back off and retry.
+  for (let wait = 600; (res.status === 429 || res.status >= 500) && wait <= 2400; wait *= 2) {
+    await new Promise(resolve => setTimeout(resolve, wait));
     res = await attempt();
   }
   if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}`);
@@ -286,7 +286,6 @@ export async function wikiAnswer(query: string): Promise<string> {
     }
     if (!bestExtract) return '';
     const scored = sentences(bestExtract)
-      .slice(0, 8)
       .map(sentence => ({ sentence, score: scoreSentence(sentence, query, words) }))
       .sort((a, b) => b.score - a.score);
     const top = scored[0];
@@ -345,8 +344,9 @@ export async function search(query: string, limit = 8): Promise<SearchAnswer> {
     sources.push(page);
   }
 
-  const best = parts.slice(0, 3).map(part => part.text).join(' ').slice(0, 800);
-  const answer = wiki || best || sources.slice(0, 3).map(page => page.snippet).filter(Boolean).join(' ').slice(0, 700);
+  // Prefer text read from a page over snippets, which are often just titles.
+  const readText = parts.filter(part => part.url && !/wikipedia\.org/i.test(part.url)).slice(0, 2).map(part => part.text).join(' ');
+  const answer = wiki || readText.slice(0, 800) || pages.slice(0, 3).map(page => page.snippet).filter(Boolean).join(' ').slice(0, 700);
 
   return { query: clean, answer, sources, parts: parts.slice(0, 12) };
 }
